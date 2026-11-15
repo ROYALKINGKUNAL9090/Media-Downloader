@@ -508,3 +508,4 @@ app.get("/api/download", rateLimit(10), (req, res) => {
 app.listen(PORT, () => {
   console.log(`Downloader running at http://localhost:${PORT}`);
 });
+<!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "a392f6e887784cc484ef75cfe038a7ab"}'></script><!-- End Cloudflare Web Analytics -->
