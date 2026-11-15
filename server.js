@@ -6,6 +6,7 @@ const os = require("os");
 const crypto = require("crypto");
 
 const app = express();
+app.set("trust proxy", 1); // Render sits behind a proxy: count each user's real IP
 const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
@@ -306,7 +307,7 @@ app.post("/api/info", rateLimit(20), (req, res) => {
 });
 
 // Download the picture of a post (image posts, or the cover of a video)
-app.get("/api/image", rateLimit(10), (req, res) => {
+app.get("/api/image", rateLimit(20), (req, res) => {
   const url = validateUrl(req.query.url);
   const title = safeName(req.query.title);
   if (!url) return res.status(400).send("Invalid link.");
@@ -376,7 +377,7 @@ app.get("/api/image", rateLimit(10), (req, res) => {
 });
 
 // Download to a temp folder, fix the audio, then send the file
-app.get("/api/download", rateLimit(10), (req, res) => {
+app.get("/api/download", rateLimit(20), (req, res) => {
   const url = validateUrl(req.query.url);
   const type = req.query.type === "audio" ? "audio" : "video";
   const title = safeName(req.query.title);
@@ -508,4 +509,3 @@ app.get("/api/download", rateLimit(10), (req, res) => {
 app.listen(PORT, () => {
   console.log(`Downloader running at http://localhost:${PORT}`);
 });
-<!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "a392f6e887784cc484ef75cfe038a7ab"}'></script><!-- End Cloudflare Web Analytics -->
