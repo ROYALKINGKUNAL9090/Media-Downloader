@@ -79,3 +79,148 @@
       <img id="thumb" alt="">
       <div id="title"></div>
       <div id="meta"></div>
+      <div class="actions">
+        <a id="dlVideo" class="btn" href="#">&#9662; VIDEO .MP4</a>
+        <a id="dlAudio" class="btn cy" href="#">&#9662; AUDIO .MP3</a>
+        <button id="dlImage" type="button">&#9662; IMAGE</button>
+      </div>
+      <div id="note">// only download content you own or have permission to save.</div>
+    </div>
+
+    <div class="foot">$ _ ready for input</div>
+  </div>
+</div>
+
+<script>
+(function(){
+  var c=document.getElementById("rain"),x=c.getContext("2d"),cols,drops;
+  var chars="01ABCDEF<>/{}[]$#";
+  function size(){c.width=innerWidth;c.height=innerHeight;cols=Math.floor(c.width/16);drops=Array(cols).fill(1)}
+  size();addEventListener("resize",size);
+  setInterval(function(){
+    x.fillStyle="rgba(3,8,6,.12)";x.fillRect(0,0,c.width,c.height);
+    x.fillStyle="#00ff9c";x.font="14px monospace";
+    for(var i=0;i<drops.length;i++){
+      x.fillText(chars[Math.floor(Math.random()*chars.length)],i*16,drops[i]*16);
+      if(drops[i]*16>c.height&&Math.random()>.975)drops[i]=0;
+      drops[i]++;
+    }
+  },60);
+})();
+</script>
+<script>
+  const form = document.getElementById("form");
+  const urlEl = document.getElementById("url");
+  const goBtn = document.getElementById("go");
+  const errEl = document.getElementById("error");
+  const resultEl = document.getElementById("result");
+  const dlVideo = document.getElementById("dlVideo");
+  const dlAudio = document.getElementById("dlAudio");
+  const dlImage = document.getElementById("dlImage");
+  const noteEl = document.getElementById("note");
+
+  let current = { url: "", title: "download" };
+
+  function fmt(sec) {
+    if (!sec) return "";
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  function showError(msg) {
+    errEl.textContent = msg;
+    errEl.style.display = "block";
+  }
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+
+    const url = urlEl.value.trim();
+    if (!url) {
+      showError("Please enter a valid link.");
+      return;
+    }
+
+    errEl.style.display = "none";
+    resultEl.style.display = "none";
+    goBtn.disabled = true;
+    goBtn.innerHTML = '<span>&gt; FETCHING<span class="blink">_</span></span>';
+
+    try {
+      const r = await fetch("/api/info", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+      });
+
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || "Something went wrong.");
+
+      current = { url, title: data.title || "download" };
+
+      const thumb = document.getElementById("thumb");
+      thumb.src = data.thumbnail || "";
+      thumb.style.display = data.thumbnail ? "block" : "none";
+
+      document.getElementById("title").textContent = data.title || "Untitled";
+      document.getElementById("meta").textContent =
+        [data.site, data.uploader, fmt(data.duration)].filter(Boolean).join(" · ");
+
+      const q = (type) =>
+        `/api/download?type=${type}&url=${encodeURIComponent(url)}&title=${encodeURIComponent(current.title)}`;
+
+      dlVideo.href = q("video");
+      dlAudio.href = q("audio");
+
+      const imageOnly = !!data.imageOnly;
+      dlVideo.style.display = imageOnly ? "none" : "";
+      dlAudio.style.display = imageOnly ? "none" : "";
+      noteEl.style.display = imageOnly ? "none" : "block";
+
+      resultEl.style.display = "block";
+    } catch (err) {
+      showError("[ERROR] " + err.message);
+    } finally {
+      goBtn.disabled = false;
+      goBtn.innerHTML = '<span>&gt; FETCH</span>';
+    }
+  });
+
+  dlImage.addEventListener("click", async () => {
+    errEl.style.display = "none";
+    dlImage.disabled = true;
+    const label = dlImage.textContent;
+    dlImage.textContent = "Getting image...";
+    try {
+      const api = `/api/image?url=${encodeURIComponent(current.url)}&title=${encodeURIComponent(current.title)}`;
+      const r = await fetch(api);
+      if (!r.ok) throw new Error((await r.text()) || "Could not get the image.");
+
+      const blob = await r.blob();
+      const ext = blob.type.includes("png")
+        ? "png"
+        : blob.type.includes("webp")
+        ? "webp"
+        : blob.type.includes("gif")
+        ? "gif"
+        : "jpg";
+
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${(current.title || "image").replace(/[^\w\- ]+/g, "").trim().slice(0, 60) || "image"}.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    } catch (err) {
+      showError("[ERROR] " + err.message);
+    } finally {
+      dlImage.disabled = false;
+      dlImage.textContent = label;
+    }
+  });
+</script>
+</body>
+</html>
