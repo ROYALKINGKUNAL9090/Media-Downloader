@@ -1,4 +1,5 @@
 node_modules/
+dist-apk/
 .env
 .env.*
 !.env.example
