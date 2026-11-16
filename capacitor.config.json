@@ -6,5 +6,10 @@
     "androidScheme": "https",
     "cleartext": true,
     "allowNavigation": ["*"]
+  },
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    }
   }
 }
