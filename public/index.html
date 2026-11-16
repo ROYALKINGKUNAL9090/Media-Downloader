@@ -118,6 +118,7 @@
   const dlAudio = document.getElementById("dlAudio");
   const dlImage = document.getElementById("dlImage");
   const noteEl = document.getElementById("note");
+  const API_BASE = window.API_BASE_URL || localStorage.getItem("API_BASE_URL") || "";
 
   let current = { url: "", title: "download" };
 
@@ -148,7 +149,7 @@
     goBtn.innerHTML = '<span>&gt; FETCHING<span class="blink">_</span></span>';
 
     try {
-      const r = await fetch("/api/info", {
+      const r = await fetch(`${API_BASE}/api/info`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url }),
@@ -168,7 +169,7 @@
         [data.site, data.uploader, fmt(data.duration)].filter(Boolean).join(" · ");
 
       const q = (type) =>
-        `/api/download?type=${type}&url=${encodeURIComponent(url)}&title=${encodeURIComponent(current.title)}`;
+        `${API_BASE}/api/download?type=${type}&url=${encodeURIComponent(url)}&title=${encodeURIComponent(current.title)}`;
 
       dlVideo.href = q("video");
       dlAudio.href = q("audio");
@@ -193,7 +194,7 @@
     const label = dlImage.textContent;
     dlImage.textContent = "Getting image...";
     try {
-      const api = `/api/image?url=${encodeURIComponent(current.url)}&title=${encodeURIComponent(current.title)}`;
+      const api = `${API_BASE}/api/image?url=${encodeURIComponent(current.url)}&title=${encodeURIComponent(current.title)}`;
       const r = await fetch(api);
       if (!r.ok) throw new Error((await r.text()) || "Could not get the image.");
 
