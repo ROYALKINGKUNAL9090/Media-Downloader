@@ -4,6 +4,7 @@
   "webDir": "public",
   "server": {
     "androidScheme": "https",
-    "cleartext": true
+    "cleartext": true,
+    "allowNavigation": ["*"]
   }
 }

@@ -267,42 +267,28 @@
     }
   });
 
-  dlImage.addEventListener("click", async () => {
+  dlVideo.addEventListener("click", (e) => {
+    e.preventDefault();
+    const apiBase = getApiBase();
+    window.location.href = apiBase
+      ? `${apiBase}/api/download?type=video&url=${encodeURIComponent(current.url)}&title=${encodeURIComponent(current.title)}`
+      : `/api/download?type=video&url=${encodeURIComponent(current.url)}&title=${encodeURIComponent(current.title)}`;
+  });
+
+  dlAudio.addEventListener("click", (e) => {
+    e.preventDefault();
+    const apiBase = getApiBase();
+    window.location.href = apiBase
+      ? `${apiBase}/api/download?type=audio&url=${encodeURIComponent(current.url)}&title=${encodeURIComponent(current.title)}`
+      : `/api/download?type=audio&url=${encodeURIComponent(current.url)}&title=${encodeURIComponent(current.title)}`;
+  });
+
+  dlImage.addEventListener("click", () => {
     errEl.style.display = "none";
-    dlImage.disabled = true;
-    const label = dlImage.textContent;
-    dlImage.textContent = "Getting image...";
-    try {
-      const apiBase = getApiBase();
-      const api = apiBase
-        ? `${apiBase}/api/image?url=${encodeURIComponent(current.url)}&title=${encodeURIComponent(current.title)}`
-        : `/api/image?url=${encodeURIComponent(current.url)}&title=${encodeURIComponent(current.title)}`;
-      const r = await fetch(api);
-      if (!r.ok) throw new Error((await r.text()) || "Could not get the image.");
-
-      const blob = await r.blob();
-      const ext = blob.type.includes("png")
-        ? "png"
-        : blob.type.includes("webp")
-        ? "webp"
-        : blob.type.includes("gif")
-        ? "gif"
-        : "jpg";
-
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = `${(current.title || "image").replace(/[^\w\- ]+/g, "").trim().slice(0, 60) || "image"}.${ext}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-
-      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-    } catch (err) {
-      showError("[ERROR] " + err.message);
-    } finally {
-      dlImage.disabled = false;
-      dlImage.textContent = label;
-    }
+    const apiBase = getApiBase();
+    window.location.href = apiBase
+      ? `${apiBase}/api/image?url=${encodeURIComponent(current.url)}&title=${encodeURIComponent(current.title)}`
+      : `/api/image?url=${encodeURIComponent(current.url)}&title=${encodeURIComponent(current.title)}`;
   });
 </script>
 </body>
