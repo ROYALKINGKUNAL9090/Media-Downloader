@@ -134,7 +134,7 @@
     const custom = (localStorage.getItem("API_BASE_URL") || window.API_BASE_URL || "").replace(/\/+$/, "");
     if (custom) return custom;
     if (isNativeApp()) {
-      return "http://127.0.0.1:3000";
+      return "https://media-downloader-w6a6.onrender.com";
     }
     return "";
   }
@@ -148,7 +148,7 @@
       serverStatus.textContent = "same-origin (" + window.location.origin + ")";
       serverStatus.style.color = "var(--g2)";
     } else {
-      serverStatus.textContent = "http://127.0.0.1:3000";
+      serverStatus.textContent = "https://media-downloader-w6a6.onrender.com";
       serverStatus.style.color = "var(--g)";
     }
   }
