@@ -28,7 +28,7 @@ Repo: https://github.com/ROYALKINGKUNAL9090/Media-Downloader.git
 Builds:
   - versionName: '1.0'
     versionCode: 1
-    commit: bee9b563ac31719ae5579cb131991b7606646442
+    commit: c0d0dadbbc1a0d630687a07522adfac477a64431
     subdir: android/app
     gradle:
       - yes
