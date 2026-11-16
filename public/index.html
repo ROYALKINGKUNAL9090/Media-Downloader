@@ -126,8 +126,17 @@
   const serverStatus = document.getElementById("serverStatus");
   const setServerBtn = document.getElementById("setServerBtn");
 
+  function isNativeApp() {
+    return !!(window.Capacitor || window.location.protocol === "capacitor:" || window.location.protocol === "file:" || (window.location.hostname === "localhost" && window.location.port === ""));
+  }
+
   function getApiBase() {
-    return (localStorage.getItem("API_BASE_URL") || window.API_BASE_URL || "").replace(/\/+$/, "");
+    const custom = (localStorage.getItem("API_BASE_URL") || window.API_BASE_URL || "").replace(/\/+$/, "");
+    if (custom) return custom;
+    if (isNativeApp()) {
+      return "http://127.0.0.1:3000";
+    }
+    return "";
   }
 
   function updateServerDisplay() {
@@ -136,16 +145,11 @@
       serverStatus.textContent = base;
       serverStatus.style.color = "var(--g)";
     } else if (window.location.protocol === "https:" || window.location.protocol === "http:") {
-      if (window.location.hostname !== "localhost" || window.location.port !== "") {
-        serverStatus.textContent = "same-origin (" + window.location.origin + ")";
-        serverStatus.style.color = "var(--g2)";
-      } else {
-        serverStatus.textContent = "not configured";
-        serverStatus.style.color = "var(--red)";
-      }
+      serverStatus.textContent = "same-origin (" + window.location.origin + ")";
+      serverStatus.style.color = "var(--g2)";
     } else {
-      serverStatus.textContent = "not configured";
-      serverStatus.style.color = "var(--red)";
+      serverStatus.textContent = "http://127.0.0.1:3000";
+      serverStatus.style.color = "var(--g)";
     }
   }
 
@@ -208,12 +212,6 @@
     const apiBase = getApiBase();
     const isApp = window.Capacitor || window.location.protocol === "capacitor:" || window.location.protocol === "file:" || (window.location.hostname === "localhost" && window.location.port === "");
 
-    if (!apiBase && isApp) {
-      showError("[ERROR] Backend server not configured. Please click [CONFIGURE] above to enter your backend server URL (e.g. https://your-app.onrender.com).");
-      promptSetServer();
-      return;
-    }
-
     errEl.style.display = "none";
     resultEl.style.display = "none";
     goBtn.disabled = true;
@@ -225,6 +223,13 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url }),
+      }).catch((netErr) => {
+        throw new Error(
+          `Cannot connect to backend server at ${targetUrl}. ` +
+          (targetUrl.includes("127.0.0.1") || targetUrl.includes("localhost")
+            ? "Run 'npm start' in Termux to start the local backend, or tap [CONFIGURE] to set a cloud URL."
+            : "Please check your server URL or network connection.")
+        );
       });
 
       const contentType = r.headers.get("content-type") || "";
