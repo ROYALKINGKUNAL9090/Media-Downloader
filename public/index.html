@@ -61,13 +61,18 @@
     <p class="boot">
       [<b>OK</b>] engine ready &nbsp;·&nbsp; [<b>OK</b>] yt-dlp loaded &nbsp;·&nbsp; [<b>OK</b>] ffmpeg loaded
     </p>
+    <div style="margin:-8px 0 16px;font-size:12px;color:var(--dim);display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+      <span>[API SERVER]:</span>
+      <span id="serverStatus" style="color:var(--c)">not configured</span>
+      <button id="setServerBtn" type="button" style="padding:2px 8px;font-size:11px;border-radius:4px;border:1px solid var(--dim);background:transparent;color:var(--g);cursor:pointer">[CONFIGURE]</button>
+    </div>
     <h1>Media Downloader<span class="cur"></span></h1>
     <p class="sub">Paste a link. Get <em>MP4</em> video or <em>MP3</em> audio.</p>
 
     <form id="form">
       <label class="field">
         <i>root@md:~$</i>
-        <input id="url" type="url" placeholder="paste link here..." autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <input id="url" type="text" inputmode="url" placeholder="paste link here..." autocomplete="off" autocapitalize="off" spellcheck="false" required>
       </label>
       <button id="go" type="submit"><span>&gt; FETCH</span></button>
     </form>
@@ -118,7 +123,48 @@
   const dlAudio = document.getElementById("dlAudio");
   const dlImage = document.getElementById("dlImage");
   const noteEl = document.getElementById("note");
-  const API_BASE = window.API_BASE_URL || localStorage.getItem("API_BASE_URL") || "";
+  const serverStatus = document.getElementById("serverStatus");
+  const setServerBtn = document.getElementById("setServerBtn");
+
+  function getApiBase() {
+    return (localStorage.getItem("API_BASE_URL") || window.API_BASE_URL || "").replace(/\/+$/, "");
+  }
+
+  function updateServerDisplay() {
+    const base = getApiBase();
+    if (base) {
+      serverStatus.textContent = base;
+      serverStatus.style.color = "var(--g)";
+    } else if (window.location.protocol === "https:" || window.location.protocol === "http:") {
+      if (window.location.hostname !== "localhost" || window.location.port !== "") {
+        serverStatus.textContent = "same-origin (" + window.location.origin + ")";
+        serverStatus.style.color = "var(--g2)";
+      } else {
+        serverStatus.textContent = "not configured";
+        serverStatus.style.color = "var(--red)";
+      }
+    } else {
+      serverStatus.textContent = "not configured";
+      serverStatus.style.color = "var(--red)";
+    }
+  }
+
+  function promptSetServer() {
+    const curr = getApiBase() || "";
+    const input = prompt("Enter your backend server URL (e.g. https://your-server.onrender.com):", curr);
+    if (input !== null) {
+      const clean = input.trim().replace(/\/+$/, "");
+      if (clean) {
+        localStorage.setItem("API_BASE_URL", clean);
+      } else {
+        localStorage.removeItem("API_BASE_URL");
+      }
+      updateServerDisplay();
+    }
+  }
+
+  if (setServerBtn) setServerBtn.addEventListener("click", promptSetServer);
+  updateServerDisplay();
 
   let current = { url: "", title: "download" };
 
@@ -132,6 +178,8 @@
   function showError(msg) {
     errEl.textContent = msg;
     errEl.style.display = "block";
+    errEl.style.color = "var(--red)";
+    errEl.style.borderColor = "rgba(255,77,109,.5)";
   }
 
   form.addEventListener("submit", async (e) => {
@@ -143,17 +191,46 @@
       return;
     }
 
+    if (url.startsWith("server ") || url.startsWith("api ") || url.startsWith("config ")) {
+      const newUrl = url.replace(/^(server|api|config)\s+/, "").trim().replace(/\/+$/, "");
+      if (newUrl) {
+        localStorage.setItem("API_BASE_URL", newUrl);
+        updateServerDisplay();
+        errEl.textContent = "[OK] API server configured to " + newUrl;
+        errEl.style.display = "block";
+        errEl.style.color = "var(--g)";
+        errEl.style.borderColor = "var(--g)";
+      }
+      urlEl.value = "";
+      return;
+    }
+
+    const apiBase = getApiBase();
+    const isApp = window.Capacitor || window.location.protocol === "capacitor:" || window.location.protocol === "file:" || (window.location.hostname === "localhost" && window.location.port === "");
+
+    if (!apiBase && isApp) {
+      showError("[ERROR] Backend server not configured. Please click [CONFIGURE] above to enter your backend server URL (e.g. https://your-app.onrender.com).");
+      promptSetServer();
+      return;
+    }
+
     errEl.style.display = "none";
     resultEl.style.display = "none";
     goBtn.disabled = true;
     goBtn.innerHTML = '<span>&gt; FETCHING<span class="blink">_</span></span>';
 
     try {
-      const r = await fetch(`${API_BASE}/api/info`, {
+      const targetUrl = apiBase ? `${apiBase}/api/info` : "/api/info";
+      const r = await fetch(targetUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url }),
       });
+
+      const contentType = r.headers.get("content-type") || "";
+      if (!contentType.includes("application/json")) {
+        throw new Error(`Server returned non-JSON response (${r.status} ${r.statusText}). Make sure your backend server URL is reachable and server.js is running.`);
+      }
 
       const data = await r.json();
       if (!r.ok) throw new Error(data.error || "Something went wrong.");
@@ -169,7 +246,9 @@
         [data.site, data.uploader, fmt(data.duration)].filter(Boolean).join(" · ");
 
       const q = (type) =>
-        `${API_BASE}/api/download?type=${type}&url=${encodeURIComponent(url)}&title=${encodeURIComponent(current.title)}`;
+        apiBase
+          ? `${apiBase}/api/download?type=${type}&url=${encodeURIComponent(url)}&title=${encodeURIComponent(current.title)}`
+          : `/api/download?type=${type}&url=${encodeURIComponent(url)}&title=${encodeURIComponent(current.title)}`;
 
       dlVideo.href = q("video");
       dlAudio.href = q("audio");
@@ -194,7 +273,10 @@
     const label = dlImage.textContent;
     dlImage.textContent = "Getting image...";
     try {
-      const api = `${API_BASE}/api/image?url=${encodeURIComponent(current.url)}&title=${encodeURIComponent(current.title)}`;
+      const apiBase = getApiBase();
+      const api = apiBase
+        ? `${apiBase}/api/image?url=${encodeURIComponent(current.url)}&title=${encodeURIComponent(current.title)}`
+        : `/api/image?url=${encodeURIComponent(current.url)}&title=${encodeURIComponent(current.title)}`;
       const r = await fetch(api);
       if (!r.ok) throw new Error((await r.text()) || "Could not get the image.");
 
