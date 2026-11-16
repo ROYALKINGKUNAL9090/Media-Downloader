@@ -126,8 +126,10 @@ function getYtDlpArgs(extraArgs = []) {
     options.push("--cookies-from-browser", browser);
   }
 
-  // This often helps with YouTube anti-bot restrictions
-  options.push("--extractor-args", "youtube:player_client=android");
+  // Pass node JS runtime for yt-dlp to solve YouTube challenges
+  options.push("--js-runtimes", "node");
+  // Multi-client fallback helps bypass YouTube anti-bot restrictions
+  options.push("--extractor-args", "youtube:player_client=android,web");
 
   // yt-dlp stops parsing options after `--`, so insert options before the URL.
   const separator = args.indexOf("--");
