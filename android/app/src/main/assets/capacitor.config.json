@@ -1,0 +1,12 @@
+{
+	"appId": "com.mediadownloader.app",
+	"appName": "Media Downloader",
+	"webDir": "public",
+	"server": {
+		"androidScheme": "https",
+		"cleartext": true,
+		"allowNavigation": [
+			"*"
+		]
+	}
+}

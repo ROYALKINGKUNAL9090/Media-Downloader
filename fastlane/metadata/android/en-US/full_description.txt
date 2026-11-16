@@ -1,0 +1,9 @@
+Media Downloader is a lightweight, privacy-focused open-source media utility that allows you to fetch and download MP4 videos, MP3 audio, and images directly from links.
+
+Features:
+- Fast video and audio extraction powered by yt-dlp.
+- Convert or download directly as MP4 video or MP3 audio.
+- Extract cover photos and image posts in original quality.
+- Native Android DownloadManager integration: saves downloaded files directly into your device's Downloads directory.
+- Fully open-source and respects user privacy with no tracking, ads, or proprietary SDKs.
+- Supports connecting to a local backend on your device or a self-hosted remote backend server.
