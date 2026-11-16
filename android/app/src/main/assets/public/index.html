@@ -132,25 +132,14 @@
 
   function getApiBase() {
     const custom = (localStorage.getItem("API_BASE_URL") || window.API_BASE_URL || "").replace(/\/+$/, "");
-    if (custom) return custom;
-    if (isNativeApp()) {
-      return "https://media-downloader-w6a6.onrender.com";
-    }
-    return "";
+    if (custom && custom !== "http://127.0.0.1:3000" && custom !== "http://localhost:3000") return custom;
+    return "https://media-downloader-w6a6.onrender.com";
   }
 
   function updateServerDisplay() {
     const base = getApiBase();
-    if (base) {
-      serverStatus.textContent = base;
-      serverStatus.style.color = "var(--g)";
-    } else if (window.location.protocol === "https:" || window.location.protocol === "http:") {
-      serverStatus.textContent = "same-origin (" + window.location.origin + ")";
-      serverStatus.style.color = "var(--g2)";
-    } else {
-      serverStatus.textContent = "https://media-downloader-w6a6.onrender.com";
-      serverStatus.style.color = "var(--g)";
-    }
+    serverStatus.textContent = base;
+    serverStatus.style.color = "var(--g)";
   }
 
   function promptSetServer() {
@@ -219,26 +208,50 @@
 
     try {
       const targetUrl = apiBase ? `${apiBase}/api/info` : "/api/info";
-      const r = await fetch(targetUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url }),
-      }).catch((netErr) => {
-        throw new Error(
-          `Cannot connect to backend server at ${targetUrl}. ` +
-          (targetUrl.includes("127.0.0.1") || targetUrl.includes("localhost")
-            ? "Run 'npm start' in Termux to start the local backend, or tap [CONFIGURE] to set a cloud URL."
-            : "Please check your server URL or network connection.")
-        );
-      });
+      const isRemote = targetUrl.includes("onrender.com") || targetUrl.startsWith("https://");
+      const maxRetries = isRemote ? 6 : 1;
+      let data = null;
 
-      const contentType = r.headers.get("content-type") || "";
-      if (!contentType.includes("application/json")) {
-        throw new Error(`Server returned non-JSON response (${r.status} ${r.statusText}). Make sure your backend server URL is reachable and server.js is running.`);
+      for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        try {
+          if (attempt > 1) {
+            goBtn.innerHTML = `<span>&gt; WAKING SERVER (${attempt}/${maxRetries})<span class="blink">_</span></span>`;
+          }
+          const r = await fetch(targetUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url }),
+          });
+
+          const contentType = r.headers.get("content-type") || "";
+
+          if (r.ok && contentType.includes("application/json")) {
+            data = await r.json();
+            break;
+          }
+
+          if (r.status >= 500 && attempt < maxRetries && isRemote) {
+            await new Promise((res) => setTimeout(res, 5000));
+            continue;
+          }
+
+          if (contentType.includes("application/json")) {
+            const errData = await r.json();
+            throw new Error(errData.error || `Server error (${r.status})`);
+          } else {
+            throw new Error(`Server returned status ${r.status} (${r.statusText || "Waking up or offline"}).`);
+          }
+        } catch (fetchErr) {
+          if (attempt < maxRetries && isRemote) {
+            goBtn.innerHTML = `<span>&gt; WAKING SERVER (${attempt}/${maxRetries})<span class="blink">_</span></span>`;
+            await new Promise((res) => setTimeout(res, 6000));
+          } else {
+            throw fetchErr;
+          }
+        }
       }
 
-      const data = await r.json();
-      if (!r.ok) throw new Error(data.error || "Something went wrong.");
+      if (!data) throw new Error("Failed to receive data from server.");
 
       current = { url, title: data.title || "download" };
 
@@ -265,7 +278,19 @@
 
       resultEl.style.display = "block";
     } catch (err) {
-      showError("[ERROR] " + err.message);
+      const targetUrl = apiBase ? `${apiBase}/api/info` : "/api/info";
+      if (err.name === "TypeError" || String(err.message).toLowerCase().includes("fetch")) {
+        showError(
+          `[ERROR] Cannot reach server. ` +
+          (targetUrl.includes("onrender.com")
+            ? "Free Render servers sleep when idle and take ~30 seconds to wake up. It is waking up now — please tap > FETCH again!"
+            : targetUrl.includes("127.0.0.1") || targetUrl.includes("localhost")
+            ? "Run 'npm start' in Termux to start the local backend."
+            : "Please check your server URL or network connection.")
+        );
+      } else {
+        showError("[ERROR] " + err.message);
+      }
     } finally {
       goBtn.disabled = false;
       goBtn.innerHTML = '<span>&gt; FETCH</span>';
