@@ -9,6 +9,19 @@ const app = express();
 app.set("trust proxy", 1); // Render sits behind a proxy: count each user's real IP
 const PORT = process.env.PORT || 3000;
 
+// Copy read-only secret cookies file to a writable /tmp location at startup
+const COOKIE_SOURCE = process.env.YOUTUBE_COOKIES_FILE || "/etc/secrets/cookies.txt";
+const WRITABLE_COOKIE_FILE = path.join(os.tmpdir(), "cookies.txt");
+
+if (COOKIE_SOURCE && fs.existsSync(COOKIE_SOURCE)) {
+  try {
+    fs.copyFileSync(COOKIE_SOURCE, WRITABLE_COOKIE_FILE);
+    console.log("Cookies copied to writable path:", WRITABLE_COOKIE_FILE);
+  } catch (e) {
+    console.error("Failed to copy cookies file:", e.message);
+  }
+}
+
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -117,11 +130,12 @@ function getYtDlpArgs(extraArgs = []) {
   const args = [...extraArgs];
   const options = [];
 
-  const cookieFile = process.env.YOUTUBE_COOKIES_FILE;
   const browser = process.env.YOUTUBE_COOKIES_BROWSER;
 
-  if (cookieFile && fs.existsSync(cookieFile)) {
-    options.push("--cookies", cookieFile);
+  if (fs.existsSync(WRITABLE_COOKIE_FILE)) {
+    options.push("--cookies", WRITABLE_COOKIE_FILE);
+  } else if (COOKIE_SOURCE && fs.existsSync(COOKIE_SOURCE)) {
+    options.push("--cookies", COOKIE_SOURCE);
   } else if (browser) {
     options.push("--cookies-from-browser", browser);
   }
