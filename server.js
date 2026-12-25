@@ -4,52 +4,26 @@ const path = require("path");
 const fs = require("fs");
 const os = require("os");
 const crypto = require("crypto");
+const { lookup } = require("dns").promises;
+const archiver = require("archiver");
 
 const app = express();
-app.set("trust proxy", 1); // Render sits behind a proxy: count each user's real IP
 const PORT = process.env.PORT || 3000;
 
-// Copy read-only secret cookies file to a writable /tmp location at startup
-const COOKIE_SOURCE = process.env.YOUTUBE_COOKIES_FILE || "/etc/secrets/cookies.txt";
-const WRITABLE_COOKIE_FILE = path.join(os.tmpdir(), "cookies.txt");
-
-if (COOKIE_SOURCE && fs.existsSync(COOKIE_SOURCE)) {
-  try {
-    fs.copyFileSync(COOKIE_SOURCE, WRITABLE_COOKIE_FILE);
-    console.log("Cookies copied to writable path:", WRITABLE_COOKIE_FILE);
-  } catch (e) {
-    console.error("Failed to copy cookies file:", e.message);
-  }
-}
-
-app.use((req, res, next) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-  if (req.method === "OPTIONS") {
-    return res.sendStatus(204);
-  }
-  next();
-});
-
-app.use(express.json());
+app.use(express.json({ limit: "1mb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
-// ---------- helpers ----------
-
 function isBlockedHost(hostname) {
-  const host = hostname.toLowerCase();
+  const host = String(hostname || "").toLowerCase();
   const normalized = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
 
   if (
     normalized === "localhost" ||
+    normalized.endsWith(".localhost") ||
     normalized.endsWith(".local") ||
     normalized === "0.0.0.0" ||
-    normalized === "::1" ||
-    normalized === "[::1]"
-  ) {
-    return true;
-  }
+    normalized === "::1"
+  ) return true;
 
   return (
     /^127\./.test(normalized) ||
@@ -57,36 +31,53 @@ function isBlockedHost(hostname) {
     /^192\.168\./.test(normalized) ||
     /^169\.254\./.test(normalized) ||
     /^172\.(1[6-9]|2\d|3[0-1])\./.test(normalized) ||
-    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(normalized)
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(normalized) ||
+    /^fc[0-9a-f]{2}:/.test(normalized) ||
+    /^fe[89ab]:/.test(normalized)
   );
 }
 
 function validateUrl(raw) {
   if (typeof raw !== "string") return null;
-
   const value = raw.trim();
   if (!value) return null;
 
-  let u;
+  let url;
   try {
-    u = new URL(value);
+    url = new URL(value);
   } catch {
     return null;
   }
 
-  if (!["http:", "https:"].includes(u.protocol)) return null;
-  if (isBlockedHost(u.hostname)) return null;
-
-  return u.toString();
+  if (!["http:", "https:"].includes(url.protocol)) return null;
+  if (isBlockedHost(url.hostname)) return null;
+  return url.toString();
 }
 
-// very simple in-memory rate limiter (per IP, per minute)
+async function validateResolvedUrl(raw) {
+  const safe = validateUrl(raw);
+  if (!safe) return null;
+
+  const url = new URL(safe);
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(url.hostname)) {
+    return isBlockedHost(url.hostname) ? null : safe;
+  }
+
+  try {
+    const addresses = await lookup(url.hostname, { all: true });
+    if (addresses.some(({ address }) => isBlockedHost(address))) return null;
+  } catch {
+    return null;
+  }
+  return safe;
+}
+
 const hits = new Map();
 function rateLimit(max) {
   return (req, res, next) => {
     const now = Date.now();
     const key = req.ip || "unknown";
-    const list = (hits.get(key) || []).filter((t) => now - t < 60_000);
+    const list = (hits.get(key) || []).filter((time) => now - time < 60_000);
     if (list.length >= max) {
       return res.status(429).json({ error: "Too many requests. Try again in a minute." });
     }
@@ -96,8 +87,17 @@ function rateLimit(max) {
   };
 }
 
-function safeName(s) {
-  return String(s || "download")
+setInterval(() => {
+  const cutoff = Date.now() - 60_000;
+  for (const [key, list] of hits) {
+    const active = list.filter((time) => time > cutoff);
+    if (active.length) hits.set(key, active);
+    else hits.delete(key);
+  }
+}, 60_000).unref();
+
+function safeName(value) {
+  return String(value || "download")
     .replace(/[\x00-\x1f\x7f]/g, "")
     .replace(/[^\w\-. ]+/g, "")
     .trim()
@@ -108,302 +108,411 @@ function cleanup(dir) {
   fs.rm(dir, { recursive: true, force: true }, () => {});
 }
 
-// run a command and collect output
-function run(cmd, args, cb) {
-  const p = spawn(cmd, args);
-  let out = "";
-  let err = "";
-  let settled = false;
-  const finish = (error) => {
-    if (settled) return;
-    settled = true;
-    cb(error, out, err);
-  };
-  p.stdout.on("data", (d) => (out += d));
-  p.stderr.on("data", (d) => (err += d));
-  p.on("error", finish);
-  p.on("close", (code) => finish(code === 0 ? null : new Error("exit " + code)));
-  return p;
-}
-
-function getYtDlpArgs(extraArgs = []) {
+function getYtDlpArgs(extraArgs = [], url = "") {
   const args = [...extraArgs];
   const options = [];
-
+  const cookieFile = process.env.YOUTUBE_COOKIES_FILE;
   const browser = process.env.YOUTUBE_COOKIES_BROWSER;
 
-  if (fs.existsSync(WRITABLE_COOKIE_FILE)) {
-    options.push("--cookies", WRITABLE_COOKIE_FILE);
-  } else if (COOKIE_SOURCE && fs.existsSync(COOKIE_SOURCE)) {
-    options.push("--cookies", COOKIE_SOURCE);
+  if (cookieFile && fs.existsSync(cookieFile)) {
+    options.push("--cookies", cookieFile);
   } else if (browser) {
     options.push("--cookies-from-browser", browser);
   }
 
-  // Pass node JS runtime for yt-dlp to solve YouTube challenges
-  options.push("--js-runtimes", "node");
-  // Multi-client fallback helps bypass YouTube anti-bot restrictions
-  options.push("--extractor-args", "youtube:player_client=android,web");
+  if (/instagram\.com|instagr\.am/i.test(url)) {
+    options.push("--extractor-args", "instagram:api_backend=v2,try_shortcode=true");
+    options.push("--add-header", "User-Agent:Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36");
+    options.push("--add-header", "Accept:*/*");
+    options.push("--add-header", "Accept-Language:en-US,en;q=0.9");
+  }
 
-  // yt-dlp stops parsing options after `--`, so insert options before the URL.
   const separator = args.indexOf("--");
   args.splice(separator === -1 ? args.length : separator, 0, ...options);
-
   return args;
 }
 
-// ---------- image helpers ----------
-
 const IMG_EXTS = ["jpg", "jpeg", "png", "webp", "gif"];
-const BROWSER_UA =
-  "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36";
+const BROWSER_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36";
 
 function imageExtMatches(url, ext) {
   const e = String(ext || "").toLowerCase();
   return IMG_EXTS.includes(e) || /\.(jpe?g|png|webp|gif)(?:[?#]|$)/i.test(String(url || ""));
 }
 
-// find the image link inside yt-dlp's JSON (first item if it is a carousel)
-function pickImageUrl(j) {
-  if (!j) return null;
-  if (Array.isArray(j.entries) && j.entries.length) return pickImageUrl(j.entries[0]);
-  if (j.url && imageExtMatches(j.url, j.ext)) return j.url;
-  if (Array.isArray(j.formats)) {
-    const f = j.formats
-      .filter((x) => x && x.url && imageExtMatches(x.url, x.ext))
-      .pop();
-    if (f) return f.url;
+function collectEntries(json) {
+  if (!json) return [];
+  if (Array.isArray(json.entries) && json.entries.length) {
+    return json.entries.flatMap((entry) => collectEntries(entry));
   }
-  if (j.thumbnail) return j.thumbnail;
-  if (Array.isArray(j.thumbnails) && j.thumbnails.length) {
-    return j.thumbnails[j.thumbnails.length - 1].url;
-  }
-  return null;
+  return [json];
 }
 
-function hasVideoContent(j) {
-  if (!j) return false;
-  if (j.vcodec && j.vcodec !== "none") return true;
-  if (Array.isArray(j.formats) && j.formats.some((f) => f && f.vcodec && f.vcodec !== "none")) {
-    return true;
+function collectImageUrls(json, includeThumbnails = false) {
+  const urls = [];
+  const entries = collectEntries(json);
+
+  for (const entry of entries) {
+    if (entry.url && imageExtMatches(entry.url, entry.ext)) urls.push(entry.url);
+    if (Array.isArray(entry.formats)) {
+      for (const format of entry.formats) {
+        if (format && format.url && imageExtMatches(format.url, format.ext)) urls.push(format.url);
+      }
+    }
   }
-  return Array.isArray(j.entries) && j.entries.some(hasVideoContent);
+
+  if (!urls.length && includeThumbnails) {
+    for (const entry of entries) {
+      if (entry.thumbnail) urls.push(entry.thumbnail);
+      if (Array.isArray(entry.thumbnails)) {
+        for (const thumbnail of entry.thumbnails) {
+          if (thumbnail && thumbnail.url) urls.push(thumbnail.url);
+        }
+      }
+    }
+  }
+
+  return [...new Set(urls)].filter((url) => {
+    try {
+      return Boolean(validateUrl(url));
+    } catch {
+      return false;
+    }
+  });
 }
 
-function decodeHtml(s) {
-  return String(s || "")
-    .replace(/&amp;/g, "&")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">");
+function hasVideoContent(json) {
+  if (!json) return false;
+  if (json.vcodec && json.vcodec !== "none") return true;
+  if (Array.isArray(json.formats) && json.formats.some((format) => format && format.vcodec && format.vcodec !== "none")) return true;
+  if (Array.isArray(json.entries) && json.entries.some(hasVideoContent)) return true;
+  return false;
 }
 
-// read the page and return its preview image + title (og:image / og:title)
+function decodeHtml(value) {
+  return String(value || "")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#x27;|&#39;/gi, "'")
+    .replace(/&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, decimal) => String.fromCodePoint(parseInt(decimal, 10)));
+}
+
 async function findPageImage(pageUrl) {
-  const safe = validateUrl(pageUrl);
+  const safe = await validateResolvedUrl(pageUrl);
   if (!safe) return null;
 
-  const r = await fetch(safe, {
+  const response = await fetch(safe, {
     headers: { "User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9" },
+    redirect: "follow",
     signal: AbortSignal.timeout(20_000),
   });
 
-  if (!r.ok) return null;
-  const html = (await r.text()).slice(0, 600_000);
-
-  const meta = (prop) => {
-    const a = html.match(
-      new RegExp(
-        '<meta[^>]+property=["\']' + prop + '["\'][^>]+content=["\']([^"\']+)["\']',
-        "i"
-      )
-    );
-    const b = html.match(
-      new RegExp(
-        '<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']' + prop + '["\']',
-        "i"
-      )
-    );
-    const m = a || b;
-    return m ? decodeHtml(m[1]) : null;
+  if (!response.ok) return null;
+  const html = (await response.text()).slice(0, 600_000);
+  const meta = (property) => {
+    const escaped = property.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const a = html.match(new RegExp(`<meta[^>]+property=["']${escaped}["'][^>]+content=["']([^"']+)`, "i"));
+    const b = html.match(new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+property=["']${escaped}["']`, "i"));
+    const match = a || b;
+    return match ? decodeHtml(match[1]) : null;
   };
 
   const image = meta("og:image");
   if (!image) return null;
-
   return { image, title: meta("og:title") || "Image" };
 }
 
-// download an image into memory (only real images, max 20 MB)
-async function fetchImage(imgUrl) {
-  const safe = validateUrl(imgUrl);
-  if (!safe) throw new Error("blocked image link");
+async function fetchResponse(url, timeout = 25_000) {
+  let current = await validateResolvedUrl(url);
+  for (let redirect = 0; current && redirect <= 5; redirect += 1) {
+    const response = await fetch(current, {
+      headers: { "User-Agent": BROWSER_UA },
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeout),
+    });
 
-  const r = await fetch(safe, {
-    headers: { "User-Agent": BROWSER_UA },
-    signal: AbortSignal.timeout(25_000),
-  });
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const location = response.headers.get("location");
+      if (!location) break;
+      current = await validateResolvedUrl(new URL(location, current).toString());
+      continue;
+    }
 
-  if (!r.ok) throw new Error("image server said " + r.status);
-  const type = (r.headers.get("content-type") || "").split(";")[0].trim();
-  if (!type.startsWith("image/")) throw new Error("link is not an image");
-
-  const buf = Buffer.from(await r.arrayBuffer());
-  if (buf.length > 20 * 1024 * 1024) throw new Error("image too big");
-
-  return { buf, type };
+    return response;
+  }
+  return null;
 }
 
-// ---------- routes ----------
+async function fetchImage(imageUrl) {
+  const response = await fetchResponse(imageUrl);
+  if (!response) throw new Error("blocked image link");
+  if (!response.ok) throw new Error("image server said " + response.status);
 
-// Get title, thumbnail, duration
-app.post("/api/info", rateLimit(20), (req, res) => {
+  const type = (response.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  if (!type.startsWith("image/")) throw new Error("link is not an image");
+
+  const buffer = Buffer.from(await response.arrayBuffer());
+  if (buffer.length > 20 * 1024 * 1024) throw new Error("image too big");
+  return { buffer, type };
+}
+
+function spawnYtDlpJson(url, extraArgs, timeout = 30_000) {
+  return new Promise((resolve) => {
+    const args = getYtDlpArgs(extraArgs, url);
+    const process = spawn("yt-dlp", args);
+    let out = "";
+    let err = "";
+    let settled = false;
+    const timer = setTimeout(() => process.kill("SIGKILL"), timeout);
+
+    process.stdout.on("data", (data) => { out += data; });
+    process.stderr.on("data", (data) => { err += data; });
+    process.on("error", () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code: null, out, err: "yt-dlp is not installed on the server.", missing: true });
+    });
+    process.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, out, err });
+    });
+  });
+}
+
+async function getJson(url, extraArgs = []) {
+  const normal = await spawnYtDlpJson(url, extraArgs);
+  if (normal.code === 0) return normal;
+  if (/youtube\.com|youtu\.be/i.test(new URL(url).hostname)) {
+    const antiBot = /sign in|not a bot|login required|cookies|rate-limit|player|403/i.test(normal.err);
+    if (antiBot) {
+      const fallbackArgs = [...extraArgs];
+      const separator = fallbackArgs.indexOf("--");
+      const insertAt = separator === -1 ? fallbackArgs.length : separator;
+      fallbackArgs.splice(insertAt, 0, "--extractor-args", "youtube:player_client=android,web");
+      return spawnYtDlpJson(url, fallbackArgs);
+    }
+  }
+  return normal;
+}
+
+function isInstagramUrl(url) {
+  try {
+    return /instagram\.com|instagr\.am/i.test(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isInstagramStoryUrl(url) {
+  return isInstagramUrl(url) && /\/stories\/|\/s\/|\/highlights\/|\/stories\/highlights\//i.test(url);
+}
+
+function isLoginError(errorText) {
+  return /login required|sign in|cookies|authentication|private|session/i.test(errorText);
+}
+
+function lastErrorLine(errorText) {
+  return String(errorText || "").trim().split(/\r?\n/).pop() || "unknown error";
+}
+
+async function sendImageResponse(res, url, title) {
+  const safeUrl = validateUrl(url);
+  if (!safeUrl) return res.status(400).send("Invalid link.");
+
+  const baseArgs = ["--dump-single-json", "--no-warnings", "--", safeUrl];
+  const result = await getJson(safeUrl, baseArgs);
+
+  let imageUrls = [];
+  if (result.code === 0) {
+    try {
+      imageUrls = collectImageUrls(JSON.parse(result.out || "null"), isInstagramUrl(safeUrl));
+    } catch {
+      imageUrls = [];
+    }
+  }
+  if (!imageUrls.length) {
+    const page = await findPageImage(safeUrl);
+    if (page) imageUrls = [page.image];
+  }
+
+  if (!imageUrls.length) {
+    const reason = isInstagramUrl(safeUrl) && isLoginError(result.err)
+      ? "Instagram requires a valid login. Update the configured cookie file or browser cookie source."
+      : "Could not get the image. " + lastErrorLine(result.err);
+    return res.status(404).send(reason);
+  }
+
+  if (imageUrls.length === 1) {
+    try {
+      const { buffer, type } = await fetchImage(imageUrls[0]);
+      const ext = type.includes("png") ? "png" : type.includes("webp") ? "webp" : type.includes("gif") ? "gif" : "jpg";
+      res.setHeader("Content-Type", type);
+      res.setHeader("Content-Disposition", `attachment; filename="${title}.${ext}"`);
+      res.setHeader("Content-Length", buffer.length);
+      return res.end(buffer);
+    } catch (error) {
+      return res.status(404).send("Could not get the image. " + error.message);
+    }
+  }
+
+  res.setHeader("Content-Type", "application/zip");
+  res.setHeader("Content-Disposition", `attachment; filename="${title}-images.zip"`);
+  const archive = archiver("zip", { zlib: { level: 6 } });
+  archive.on("error", (error) => {
+    if (!res.headersSent) res.status(500).send("Could not build the archive. " + error.message);
+    else res.destroy(error);
+  });
+  archive.pipe(res);
+
+  let added = 0;
+  for (let index = 0; index < imageUrls.length; index += 1) {
+    try {
+      const { buffer, type } = await fetchImage(imageUrls[index]);
+      const ext = type.includes("png") ? "png" : type.includes("webp") ? "webp" : type.includes("gif") ? "gif" : "jpg";
+      archive.append(buffer, { name: `${String(index + 1).padStart(2, "0")}.${ext}` });
+      added += 1;
+    } catch (error) {
+      // Continue with the remaining valid images.
+    }
+  }
+
+  if (!added) {
+    archive.abort();
+    if (!res.headersSent) res.status(404).send("Could not get the image files.");
+  } else {
+    archive.finalize();
+  }
+}
+
+app.post("/api/info", rateLimit(20), async (req, res) => {
   const url = validateUrl(req.body && req.body.url);
   if (!url) return res.status(400).json({ error: "Please enter a valid link." });
 
-  const p = spawn("yt-dlp", getYtDlpArgs([
-    "--no-playlist",
-    "--dump-single-json",
-    "--no-warnings",
-    "--",
-    url,
-  ]));
+  const args = ["--no-warnings", "--dump-single-json", "--", url];
+  const result = await getJson(url, args);
 
-  let out = "";
-  let err = "";
-  let settled = false;
-  const timer = setTimeout(() => p.kill("SIGKILL"), 30_000);
+  if (result.missing) {
+    return res.status(500).json({ error: result.err });
+  }
 
-  p.stdout.on("data", (d) => (out += d));
-  p.stderr.on("data", (d) => (err += d));
-  p.on("error", () => {
-    if (settled) return;
-    settled = true;
-    clearTimeout(timer);
-    res.status(500).json({ error: "yt-dlp is not installed on the server." });
-  });
-
-  p.on("close", async (code) => {
-    if (settled) return;
-    settled = true;
-    clearTimeout(timer);
-
-    if (code !== 0) {
-      console.error("yt-dlp error:", err);
-      const reason = err.trim().split("\n").pop() || "unknown";
-
-      const host = new URL(url).hostname;
-      const isYouTube = /youtube\.com|youtu\.be/i.test(host);
-      const blocked = /sign in|not a bot|login required|cookies|rate-limit/i.test(err);
-
-      if (!isYouTube && !blocked) {
-        try {
-          const page = await findPageImage(url);
-          if (page) {
-            return res.json({
-              title: page.title,
-              thumbnail: page.image,
-              site: host.replace(/^www\./, ""),
-              imageOnly: true,
-            });
-          }
-        } catch (e) {
-          console.error("image fallback error:", e.message);
-        }
-      }
-
-      return res.status(422).json({ error: "Reason: " + reason });
-    }
-
-    try {
-      const j = JSON.parse(out);
-      res.json({
-        title: j.title,
-        thumbnail: j.thumbnail,
-        duration: j.duration,
-        uploader: j.uploader,
-        site: j.extractor_key,
-        imageOnly: Boolean(pickImageUrl(j) && !hasVideoContent(j)),
+  if (result.code !== 0) {
+    if (isInstagramUrl(url) && isLoginError(result.err)) {
+      return res.status(422).json({
+        error: "Instagram requires login for this content. Update YOUTUBE_COOKIES_FILE or YOUTUBE_COOKIES_BROWSER with a valid session cookie.",
       });
-    } catch {
-      res.status(500).json({ error: "Unexpected response from downloader." });
     }
-  });
+
+    const host = new URL(url).hostname;
+    if (!/youtube\.com|youtu\.be/i.test(host) && isInstagramUrl(url)) {
+      const page = await findPageImage(url);
+      if (page) {
+        return res.json({
+          title: page.title,
+          thumbnail: page.image,
+          site: "instagram",
+          imageOnly: true,
+          mediaType: isInstagramStoryUrl(url) ? "story" : "photo",
+          imageCount: 1,
+        });
+      }
+    }
+
+    return res.status(422).json({ error: "Could not read this link. Reason: " + lastErrorLine(result.err) });
+  }
+
+  try {
+    const json = JSON.parse(result.out);
+    const entries = collectEntries(json);
+    const imageUrls = collectImageUrls(json);
+    const videos = hasVideoContent(json);
+    const story = isInstagramStoryUrl(url);
+    const instagram = isInstagramUrl(url);
+    const carousel = instagram && entries.length > 1 && imageUrls.length > 1 && !videos;
+
+    return res.json({
+      title: json.title || entries[0]?.title || "Untitled",
+      thumbnail: imageUrls[0] || json.thumbnail || null,
+      duration: json.duration,
+      uploader: json.uploader,
+      site: json.extractor_key || new URL(url).hostname.replace(/^www\./, ""),
+      imageOnly: Boolean(imageUrls.length && !videos),
+      mediaType: story ? "story" : carousel ? "carousel" : imageUrls.length && !videos ? "photo" : "video",
+      imageCount: imageUrls.length,
+      itemCount: entries.length,
+    });
+  } catch {
+    return res.status(500).json({ error: "Unexpected response from downloader." });
+  }
 });
 
-// Download the picture of a post (image posts, or the cover of a video)
-app.get("/api/image", rateLimit(20), (req, res) => {
+app.get("/api/image", rateLimit(10), async (req, res) => {
   const url = validateUrl(req.query.url);
   const title = safeName(req.query.title);
   if (!url) return res.status(400).send("Invalid link.");
-
-  const p = spawn("yt-dlp", getYtDlpArgs([
-    "--playlist-items", "1",
-    "--dump-single-json",
-    "--no-warnings",
-    "--",
-    url,
-  ]));
-
-  let out = "";
-  let err = "";
-  let settled = false;
-  const timer = setTimeout(() => p.kill("SIGKILL"), 30_000);
-
-  p.stdout.on("data", (d) => (out += d));
-  p.stderr.on("data", (d) => (err += d));
-
-  const sendImage = async (imgUrl) => {
-    const { buf, type } = await fetchImage(imgUrl);
-    const ext = type.includes("png")
-      ? "png"
-      : type.includes("webp")
-      ? "webp"
-      : type.includes("gif")
-      ? "gif"
-      : "jpg";
-
-    res.setHeader("Content-Type", type);
-    res.setHeader("Content-Disposition", `attachment; filename="${title}.${ext}"`);
-    res.setHeader("Content-Length", buf.length);
-    res.end(buf);
-  };
-
-  const viaPage = async () => {
-    const page = await findPageImage(url);
-    if (!page) throw new Error("no image found on this page");
-    await sendImage(page.image);
-  };
-
-  p.on("error", () => {
-    if (settled) return;
-    settled = true;
-    clearTimeout(timer);
-    if (!res.headersSent) res.status(500).send("yt-dlp is not installed on the server.");
-  });
-
-  p.on("close", async (code) => {
-    if (settled) return;
-    settled = true;
-    clearTimeout(timer);
-    try {
-      if (code === 0) {
-        const imgUrl = pickImageUrl(JSON.parse(out));
-        if (imgUrl) return await sendImage(imgUrl);
-      } else {
-        console.error("image info error:", err);
-      }
-      await viaPage();
-    } catch (e) {
-      console.error("image error:", e.message);
-      if (!res.headersSent) res.status(404).send("Could not get the image. " + e.message);
-    }
-  });
+  await sendImageResponse(res, url, title);
 });
 
-// Download to a temp folder, fix the audio, then send the file
-app.get("/api/download", rateLimit(20), (req, res) => {
+function sendDownloadedFile(res, file, title, dir) {
+  const outputExt = path.extname(file).slice(1).toLowerCase();
+  const outputMime = {
+    mp4: "video/mp4",
+    webm: "video/webm",
+    mov: "video/quicktime",
+    mkv: "video/x-matroska",
+    mp3: "audio/mpeg",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    png: "image/png",
+    webp: "image/webp",
+  }[outputExt] || "application/octet-stream";
+
+  if (!fs.existsSync(file)) {
+    cleanup(dir);
+    return res.status(404).send("Downloaded file was not found.");
+  }
+
+  res.setHeader("Content-Type", outputMime);
+  res.setHeader("Content-Disposition", `attachment; filename="${title}.${outputExt || "download"}"`);
+  res.setHeader("Content-Length", fs.statSync(file).size);
+  const stream = fs.createReadStream(file);
+  stream.pipe(res);
+  stream.on("close", () => cleanup(dir));
+  res.on("close", () => cleanup(dir));
+}
+
+function sendArchive(res, files, title, dir) {
+  if (!files.length) {
+    cleanup(dir);
+    return res.status(404).send("No downloadable media found.");
+  }
+  if (files.length === 1) return sendDownloadedFile(res, files[0], title, dir);
+
+  res.setHeader("Content-Type", "application/zip");
+  res.setHeader("Content-Disposition", `attachment; filename="${title}-media.zip"`);
+  const archive = archiver("zip", { zlib: { level: 6 } });
+  archive.on("error", (error) => {
+    cleanup(dir);
+    if (!res.headersSent) res.status(500).send("Could not build the archive. " + error.message);
+    else res.destroy(error);
+  });
+  archive.pipe(res);
+
+  files.forEach((file, index) => {
+    archive.file(file, { name: `${String(index + 1).padStart(2, "0")}${path.extname(file)}` });
+  });
+
+  res.on("close", () => cleanup(dir));
+  archive.finalize();
+}
+
+app.get("/api/download", rateLimit(10), (req, res) => {
   const url = validateUrl(req.query.url);
   const type = req.query.type === "audio" ? "audio" : "video";
   const title = safeName(req.query.title);
@@ -411,127 +520,190 @@ app.get("/api/download", rateLimit(20), (req, res) => {
 
   const dir = path.join(os.tmpdir(), "dl-" + crypto.randomBytes(8).toString("hex"));
   fs.mkdirSync(dir, { recursive: true });
-  const outTemplate = path.join(dir, "raw.%(ext)s");
 
-  let args;
-  let ext;
-  let mime;
+  if (isInstagramStoryUrl(url)) {
+    const outTemplate = path.join(dir, "story%(playlist_index)d.%(ext)s");
+    const args = getYtDlpArgs([
+      "--yes-playlist",
+      "--ignore-errors",
+      "--no-warnings",
+      "--print", "after_move:filepath",
+      "-o", outTemplate,
+      "--", url,
+    ], url);
 
-  if (type === "audio") {
-    args = getYtDlpArgs([
-      "--no-playlist",
-      "-f", "bestaudio/best",
-      "-x", "--audio-format", "mp3", "--audio-quality", "0",
-      "--print", "after_move:filepath",
-      "-o", outTemplate, "--", url,
-    ]);
-    ext = "mp3";
-    mime = "audio/mpeg";
-  } else {
-    args = getYtDlpArgs([
-      "--no-playlist",
-      "-f", "bv*+ba/b",
-      "-S", "res:1080,vcodec:h264,acodec:aac",
-      "--merge-output-format", "mp4",
-      "--print", "after_move:filepath",
-      "-o", outTemplate, "--", url,
-    ]);
-    ext = "mp4";
-    mime = "video/mp4";
+    const process = spawn("yt-dlp", args);
+    let out = "";
+    let err = "";
+    let settled = false;
+    const timer = setTimeout(() => process.kill("SIGKILL"), 10 * 60_000);
+
+    res.on("close", () => {
+      if (!res.writableEnded) process.kill("SIGKILL");
+    });
+    process.stdout.on("data", (data) => { out += data; });
+    process.stderr.on("data", (data) => { err += data; });
+    process.on("error", () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup(dir);
+      if (!res.headersSent) res.status(500).send("yt-dlp is not installed on the server.");
+    });
+    process.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+
+      const printed = out.trim().split(/\r?\n/).map((file) => path.resolve(file)).filter((file) => {
+        return file.startsWith(dir + path.sep) && fs.existsSync(file);
+      });
+      const fallbackFiles = fs.readdirSync(dir).map((file) => path.join(dir, file)).filter((file) => fs.existsSync(file));
+      const files = [...new Set(printed.length ? printed : fallbackFiles)];
+
+      if (code !== 0 && !files.length) {
+        cleanup(dir);
+        const reason = isLoginError(err)
+          ? "Instagram requires login. Update YOUTUBE_COOKIES_FILE or YOUTUBE_COOKIES_BROWSER with a valid session cookie."
+          : lastErrorLine(err);
+        return res.status(422).send("Story download failed. Reason: " + reason);
+      }
+      return sendArchive(res, files, title, dir);
+    });
+    return;
   }
 
-  const p = spawn("yt-dlp", args);
+  const outTemplate = path.join(dir, "raw.%(ext)s");
+  const baseArgs = type === "audio"
+    ? [
+        "--no-playlist",
+        "-f", "bestaudio/best",
+        "-x", "--audio-format", "mp3", "--audio-quality", "0",
+        "--print", "after_move:filepath",
+        "-o", outTemplate, "--", url,
+      ]
+    : [
+        "--no-playlist",
+        "-f", "bv*+ba/b",
+        "-S", "res:1080,vcodec:h264,acodec:aac",
+        "--merge-output-format", "mp4",
+        "--print", "after_move:filepath",
+        "-o", outTemplate, "--", url,
+      ];
+
+  let currentAttempt = 0;
   let out = "";
   let err = "";
-  p.stdout.on("data", (d) => (out += d));
-  p.stderr.on("data", (d) => (err += d));
-  const timer = setTimeout(() => p.kill("SIGKILL"), 10 * 60_000);
-
+  let settled = false;
   let aborted = false;
+  let process;
+  const timer = setTimeout(() => { if (process) process.kill("SIGKILL"); }, 10 * 60_000);
+
   res.on("close", () => {
     if (!res.writableEnded) {
       aborted = true;
-      p.kill("SIGKILL");
+      if (process) process.kill("SIGKILL");
     }
   });
 
-  function fail(msg) {
+  function fail(message) {
     cleanup(dir);
-    if (!res.headersSent) res.status(500).send(msg);
+    if (!res.headersSent) res.status(500).send(message);
   }
 
-  let settled = false;
+  function startAttempt(fallback) {
+    out = "";
+    err = "";
+    const attemptArgs = fallback
+      ? [...baseArgs.slice(0, -2), "--extractor-args", "youtube:player_client=android,web", "--", url]
+      : baseArgs;
+    process = spawn("yt-dlp", getYtDlpArgs(attemptArgs, url));
 
-  function send(file) {
-    const outputExt = type === "audio" ? ext : (path.extname(file).slice(1).toLowerCase() || ext);
-    const outputMime = type === "audio"
-      ? mime
-      : ({ mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", mkv: "video/x-matroska" }[outputExt] || "application/octet-stream");
-    res.setHeader("Content-Type", outputMime);
-    res.setHeader("Content-Disposition", `attachment; filename="${title}.${outputExt}"`);
-    res.setHeader("Content-Length", fs.statSync(file).size);
-    const stream = fs.createReadStream(file);
-    stream.pipe(res);
-    const done = () => cleanup(dir);
-    stream.on("close", done);
-    res.on("close", done);
-  }
+    process.stdout.on("data", (data) => { out += data; });
+    process.stderr.on("data", (data) => { err += data; });
+    process.on("error", () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fail("yt-dlp is not installed on the server.");
+    });
+    process.on("close", (code) => {
+      if (aborted) {
+        cleanup(dir);
+        return;
+      }
 
-  p.on("error", () => {
-    if (settled) return;
-    settled = true;
-    clearTimeout(timer);
-    fail("yt-dlp is not installed on the server.");
-  });
+      const printedPath = out.trim().split(/\r?\n/).pop();
+      const resolved = printedPath ? path.resolve(printedPath) : "";
+      const raw = resolved && resolved.startsWith(dir + path.sep) && fs.existsSync(resolved)
+        ? resolved
+        : path.join(dir, "raw." + (type === "audio" ? "mp3" : "mp4"));
 
-  p.on("close", (code) => {
-    if (settled) return;
-    settled = true;
-    clearTimeout(timer);
-    if (aborted) return cleanup(dir);
+      if (code !== 0 && currentAttempt === 0 && /youtube\.com|youtu\.be/i.test(new URL(url).hostname) && /sign in|not a bot|login required|cookies|rate-limit|403/i.test(err)) {
+        currentAttempt = 1;
+        startAttempt(true);
+        return;
+      }
 
-    const printedPath = out.trim().split(/\r?\n/).pop();
-    const raw = printedPath && path.resolve(printedPath).startsWith(dir + path.sep)
-      ? path.resolve(printedPath)
-      : path.join(dir, "raw." + ext);
-    if (code !== 0 || !fs.existsSync(raw)) {
-      console.error("download error:", err);
-      const reason = err.trim().split("\n").pop() || "unknown";
-      return fail("Download failed. Reason: " + reason);
-    }
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
 
-    if (type === "audio") return send(raw);
+      if (code !== 0 || !fs.existsSync(raw)) {
+        console.error("download error:", lastErrorLine(err));
+        return fail("Download failed. Reason: " + lastErrorLine(err));
+      }
 
-    const fixed = path.join(dir, "fixed.mp4");
-    run(
-      "ffmpeg",
-      [
+      if (type === "audio") return sendDownloadedFile(res, raw, title, dir);
+
+      const fixed = path.join(dir, "fixed.mp4");
+      const ffmpeg = spawn("ffmpeg", [
         "-y", "-i", raw,
         "-map", "0:v:0?", "-map", "0:a:0?",
         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
         "-movflags", "+faststart",
         fixed,
-      ],
-      (e, _o, ffErr) => {
+      ]);
+      let ffErr = "";
+      let ffFinished = false;
+      const ffTimer = setTimeout(() => ffmpeg.kill("SIGKILL"), 2 * 60_000);
+      ffmpeg.stderr.on("data", (data) => { ffErr += data; });
+      ffmpeg.on("error", () => {
+        clearTimeout(ffTimer);
+        if (!aborted) sendDownloadedFile(res, raw, title, dir);
+      });
+      ffmpeg.on("close", (ffCode) => {
+        clearTimeout(ffTimer);
+        if (ffFinished) return;
+        ffFinished = true;
         if (aborted) return cleanup(dir);
-        if (e || !fs.existsSync(fixed)) {
-          console.error("ffmpeg error:", ffErr);
-          return send(raw);
+        if (ffCode !== 0 || !fs.existsSync(fixed)) {
+          console.error("ffmpeg error:", lastErrorLine(ffErr));
+          return sendDownloadedFile(res, raw, title, dir);
         }
+        return sendDownloadedFile(res, fixed, title, dir);
+      });
+    });
+  }
 
-        run(
-          "ffprobe",
-          ["-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name", "-of", "csv=p=0", fixed],
-          (_e2, probeOut) => {
-            console.log("audio streams in final file:", probeOut.trim() || "NONE");
-            send(fixed);
-          }
-        );
-      }
-    );
+  startAttempt(false);
+});
+
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Downloader running at http://localhost:${PORT}`);
   });
-});
+}
 
-app.listen(PORT, () => {
-  console.log(`Downloader running at http://localhost:${PORT}`);
-});
+module.exports = {
+  app,
+  validateUrl,
+  getYtDlpArgs,
+  collectEntries,
+  collectImageUrls,
+  hasVideoContent,
+  decodeHtml,
+  isInstagramUrl,
+  isInstagramStoryUrl,
+  safeName,
+};
