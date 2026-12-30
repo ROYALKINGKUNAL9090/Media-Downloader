@@ -391,6 +391,10 @@ async function sendImageResponse(res, url, title) {
   }
 }
 
+app.get("/api/health", (req, res) => {
+  res.json({ status: "ok", service: "media-downloader" });
+});
+
 app.post("/api/info", rateLimit(20), async (req, res) => {
   const url = validateUrl(req.body && req.body.url);
   if (!url) return res.status(400).json({ error: "Please enter a valid link." });
@@ -690,8 +694,8 @@ app.get("/api/download", rateLimit(10), (req, res) => {
 });
 
 if (require.main === module) {
-  app.listen(PORT, () => {
-    console.log(`Downloader running at http://localhost:${PORT}`);
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Downloader running on http://0.0.0.0:${PORT}`);
   });
 }
 

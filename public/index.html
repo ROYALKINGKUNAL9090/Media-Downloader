@@ -136,10 +136,23 @@
     return "http://127.0.0.1:3000";
   }
 
-  function updateServerDisplay() {
+  async function updateServerDisplay() {
     const base = getApiBase();
-    serverStatus.textContent = base;
-    serverStatus.style.color = "var(--g)";
+    serverStatus.textContent = base + " (checking...)";
+    serverStatus.style.color = "var(--c)";
+    try {
+      const res = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(3000) });
+      if (res.ok) {
+        serverStatus.textContent = base + " [ONLINE]";
+        serverStatus.style.color = "var(--g)";
+      } else {
+        serverStatus.textContent = base + " [OFFLINE]";
+        serverStatus.style.color = "var(--red)";
+      }
+    } catch {
+      serverStatus.textContent = base + " [WAKING/OFFLINE]";
+      serverStatus.style.color = "var(--red)";
+    }
   }
 
   function promptSetServer() {

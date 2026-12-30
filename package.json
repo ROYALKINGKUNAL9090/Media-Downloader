@@ -6,7 +6,9 @@
   "scripts": {
     "start": "node server.js",
     "cap:sync": "cap sync",
-    "cap:build": "cap sync android"
+    "cap:build": "cap sync android",
+    "android:sync": "npx cap sync android",
+    "android:build": "bash ./build-apk.sh"
   },
   "dependencies": {
     "@capacitor/android": "^8.6.2",

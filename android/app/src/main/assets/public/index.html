@@ -67,7 +67,7 @@
       <button id="setServerBtn" type="button" style="padding:2px 8px;font-size:11px;border-radius:4px;border:1px solid var(--dim);background:transparent;color:var(--g);cursor:pointer">[CONFIGURE]</button>
     </div>
     <h1>Media Downloader<span class="cur"></span></h1>
-    <p class="sub">Paste a link. Get <em>MP4</em> video or <em>MP3</em> audio.</p>
+    <p class="sub">Paste a link. Get <em>MP4</em> video, <em>MP3</em> audio or Instagram photos/stories.</p>
 
     <form id="form">
       <label class="field">
@@ -133,13 +133,26 @@
   function getApiBase() {
     const custom = (localStorage.getItem("API_BASE_URL") || window.API_BASE_URL || "").replace(/\/+$/, "");
     if (custom && custom !== "http://127.0.0.1:3000" && custom !== "http://localhost:3000") return custom;
-    return "https://media-downloader-w6a6.onrender.com";
+    return "http://127.0.0.1:3000";
   }
 
-  function updateServerDisplay() {
+  async function updateServerDisplay() {
     const base = getApiBase();
-    serverStatus.textContent = base;
-    serverStatus.style.color = "var(--g)";
+    serverStatus.textContent = base + " (checking...)";
+    serverStatus.style.color = "var(--c)";
+    try {
+      const res = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(3000) });
+      if (res.ok) {
+        serverStatus.textContent = base + " [ONLINE]";
+        serverStatus.style.color = "var(--g)";
+      } else {
+        serverStatus.textContent = base + " [OFFLINE]";
+        serverStatus.style.color = "var(--red)";
+      }
+    } catch {
+      serverStatus.textContent = base + " [WAKING/OFFLINE]";
+      serverStatus.style.color = "var(--red)";
+    }
   }
 
   function promptSetServer() {
@@ -261,7 +274,13 @@
 
       document.getElementById("title").textContent = data.title || "Untitled";
       document.getElementById("meta").textContent =
-        [data.site, data.uploader, fmt(data.duration)].filter(Boolean).join(" · ");
+        [
+          data.site,
+          data.uploader,
+          fmt(data.duration),
+          data.mediaType === "carousel" ? `${data.imageCount} photos` : "",
+          data.mediaType === "story" ? "Instagram story" : ""
+        ].filter(Boolean).join(" · ");
 
       const q = (type) =>
         apiBase
@@ -272,8 +291,12 @@
       dlAudio.href = q("audio");
 
       const imageOnly = !!data.imageOnly;
-      dlVideo.style.display = imageOnly ? "none" : "";
-      dlAudio.style.display = imageOnly ? "none" : "";
+      const story = data.mediaType === "story";
+      dlVideo.style.display = imageOnly && !story ? "none" : "";
+      dlVideo.textContent = story ? "↓ STORY / MEDIA" : "↓ VIDEO .MP4";
+      dlAudio.style.display = imageOnly || story ? "none" : "";
+      dlImage.style.display = story ? "none" : (imageOnly ? "" : "none");
+      dlImage.textContent = data.mediaType === "carousel" ? "↓ CAROUSEL .ZIP" : "↓ IMAGE";
       noteEl.style.display = imageOnly ? "none" : "block";
 
       resultEl.style.display = "block";
